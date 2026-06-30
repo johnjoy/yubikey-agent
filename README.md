@@ -1,5 +1,12 @@
 # yubikey-agent
 
+> **Local patch note:** this checkout adds an opt-in compatibility mode for
+> **imported / non-attestable PIV keys** in slot 9a, enabled with
+> `YUBIKEY_AGENT_ALLOW_MISSING_ATTESTATION=1` (or `-allow-missing-attestation`).
+> Default behavior is unchanged. See [imported-keys.md](imported-keys.md) for the
+> rationale, the security trade-off, and the local Homebrew tap
+> (`yubikey-agent-imported`).
+
 yubikey-agent is a seamless ssh-agent for YubiKeys.
 
 * **Easy to use.** A one-command setup, one environment variable, and it just runs in the background.

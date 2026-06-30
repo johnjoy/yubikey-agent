@@ -51,6 +51,8 @@ func main() {
 	socketPath := flag.String("l", "", "agent: path of the UNIX socket to listen on")
 	resetFlag := flag.Bool("really-delete-all-piv-keys", false, "setup: reset the PIV applet")
 	setupFlag := flag.Bool("setup", false, "setup: configure a new YubiKey")
+	allowMissingAttestationFlag := flag.Bool("allow-missing-attestation", false,
+		"agent: allow using a slot 9a key that has no PIV attestation (e.g. an imported key)")
 	flag.Parse()
 
 	if flag.NArg() > 0 {
@@ -70,18 +72,29 @@ func main() {
 			flag.Usage()
 			os.Exit(1)
 		}
-		runAgent(*socketPath)
+		runAgent(*socketPath, *allowMissingAttestationFlag || allowMissingAttestationEnv())
 	}
 }
 
-func runAgent(socketPath string) {
+// allowMissingAttestationEnv reports whether the opt-in compatibility mode for
+// non-attestable (e.g. imported) PIV keys is enabled via the environment. This
+// is the supported way to enable it from Homebrew services and other daemons.
+func allowMissingAttestationEnv() bool {
+	switch strings.ToLower(os.Getenv("YUBIKEY_AGENT_ALLOW_MISSING_ATTESTATION")) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+func runAgent(socketPath string, allowMissingAttestation bool) {
 	if terminal.IsTerminal(int(os.Stdin.Fd())) {
 		log.Println("Warning: yubikey-agent is meant to run as a background daemon.")
 		log.Println("Running multiple instances is likely to lead to conflicts.")
 		log.Println("Consider using the launchd or systemd services.")
 	}
 
-	a := &Agent{}
+	a := &Agent{allowMissingAttestation: allowMissingAttestation}
 
 	c := make(chan os.Signal)
 	signal.Notify(c, syscall.SIGHUP)
@@ -126,6 +139,11 @@ type Agent struct {
 	// more than a few seconds for the touch operation. It is paused and reset
 	// by getPIN so it won't fire while waiting for the PIN.
 	touchNotification *time.Timer
+
+	// allowMissingAttestation enables an opt-in compatibility mode that lets the
+	// agent use a slot 9a key without a PIV attestation statement, such as an
+	// imported key. It is off by default. See isMissingAttestationError.
+	allowMissingAttestation bool
 }
 
 var _ agent.ExtendedAgent = &Agent{}
@@ -281,6 +299,25 @@ func (a *Agent) signers() ([]ssh.Signer, error) {
 		pk.(ssh.CryptoPublicKey).CryptoPublicKey(),
 		piv.KeyAuth{PINPrompt: a.getPIN},
 	)
+	if err != nil && a.allowMissingAttestation && isMissingAttestationError(err) {
+		// piv-go only reads the slot's attestation certificate to infer the PIN
+		// policy. Imported keys have no attestation, so that lookup fails. When
+		// the operator has explicitly opted in, retry with an explicit PIN
+		// policy, which makes piv-go skip the attestation lookup entirely. The
+		// private key still lives on the YubiKey and all signing happens
+		// on-card; we only forgo the unavailable on-token-generation proof.
+		//
+		// PINPolicyOnce caches the PIN for the session, matching the policy that
+		// `yubikey-agent -setup` configures for generated keys. The touch policy
+		// is NOT set here: touch is enforced by the YubiKey itself according to
+		// how the key was imported and cannot be changed by the agent.
+		log.Println("WARNING: missing PIV attestation accepted; key may be imported and is not proven to be generated on-token")
+		priv, err = a.yk.PrivateKey(
+			piv.SlotAuthentication,
+			pk.(ssh.CryptoPublicKey).CryptoPublicKey(),
+			piv.KeyAuth{PINPrompt: a.getPIN, PINPolicy: piv.PINPolicyOnce},
+		)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare private key: %w", err)
 	}
@@ -289,6 +326,37 @@ func (a *Agent) signers() ([]ssh.Signer, error) {
 		return nil, fmt.Errorf("failed to prepare signer: %w", err)
 	}
 	return []ssh.Signer{s}, nil
+}
+
+// isMissingAttestationError reports whether err is the specific failure that
+// occurs when the key in the slot has no PIV attestation statement, which
+// normally means it was imported rather than generated on-token.
+//
+// piv-go's pinPolicy() is the only code path that emits the "get attestation
+// cert" prefix, and it does so exactly when Attest() on the slot fails. For an
+// imported/non-attestable key the card answers with the "object not found"
+// status (0x6a80, surfaced as piv.ErrNotFound). Note that pinPolicy() flattens
+// the underlying error with %v, so the typed error is not preserved in the
+// chain and we must also match on the message text.
+//
+// Requiring both the wrapper and the object-not-found signature keeps this from
+// matching unrelated failures (PIN errors, card/PC-SC errors, certificate
+// parsing errors, signing errors, or a genuinely missing certificate), which
+// must continue to propagate.
+func isMissingAttestationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "get attestation cert") {
+		return false
+	}
+	if errors.Is(err, piv.ErrNotFound) {
+		return true
+	}
+	return strings.Contains(msg, piv.ErrNotFound.Error()) ||
+		strings.Contains(msg, "6a80") ||
+		strings.Contains(msg, "6a82")
 }
 
 func (a *Agent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
